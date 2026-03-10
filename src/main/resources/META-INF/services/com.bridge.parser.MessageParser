@@ -1,0 +1,7 @@
+# Register custom MessageParser implementations here — one fully-qualified class name per line.
+#
+# The built-in XmlXPathMessageParser is always registered automatically and does NOT
+# need to be listed here. Custom parsers run BEFORE it (lower order() value wins).
+#
+# Example:
+# com.example.MyTopicMessageParser

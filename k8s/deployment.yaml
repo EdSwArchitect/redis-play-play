@@ -1,0 +1,240 @@
+---
+# =============================================================================
+# ConfigMap — non-sensitive runtime configuration
+# Env vars are auto-mapped by SmallRye Config:
+#   bridge.kafka.topic  <-->  BRIDGE_KAFKA_TOPIC
+# =============================================================================
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kafka-redis-bridge-config
+  namespace: platform
+  labels:
+    app: kafka-redis-bridge
+data:
+  # Kafka
+  BRIDGE_KAFKA_TOPIC: "bridge-input"
+  BRIDGE_KAFKA_GROUP_ID: "kafka-redis-bridge"
+  BRIDGE_KAFKA_AUTO_OFFSET_RESET: "earliest"
+  BRIDGE_KAFKA_MAX_POLL_RECORDS: "500"
+  BRIDGE_KAFKA_POLL_TIMEOUT: "PT1S"
+  BRIDGE_KAFKA_SECURITY_PROTOCOL: "SASL_SSL"
+
+  # Redis
+  BRIDGE_REDIS_HOST: "redis-primary.platform.svc.cluster.local"
+  BRIDGE_REDIS_PORT: "6379"
+  BRIDGE_REDIS_DATABASE: "0"
+  BRIDGE_REDIS_KEY_PREFIX: "bridge"
+  BRIDGE_REDIS_DEFAULT_TTL_SECONDS: "86400"
+  BRIDGE_REDIS_USE_TLS: "false"
+  BRIDGE_REDIS_POOL_MAX_TOTAL: "16"
+  BRIDGE_REDIS_POOL_MAX_IDLE: "8"
+  BRIDGE_REDIS_POOL_MIN_IDLE: "2"
+
+  # XML / XPath parser
+  # XPath to derive the Redis primary key from each incoming XML document
+  BRIDGE_PARSER_XPATH_PRIMARY_KEY_XPATH: "/Order/Header/OrderId"
+
+  # Secondary index fields — one env var per index
+  # fieldName (lower-camel) maps to SmallRye key bridge.parser.xpath.indexes.{name}
+  BRIDGE_PARSER_XPATH_INDEXES_CUSTOMERID: "/Order/Header/CustomerId"
+  BRIDGE_PARSER_XPATH_INDEXES_STATUS:     "/Order/Header/Status"
+  BRIDGE_PARSER_XPATH_INDEXES_REGION:     "/Order/Routing/Region"
+
+  # Namespace bindings (uncomment if your XML uses namespaces)
+  # BRIDGE_PARSER_XPATH_NAMESPACES_ORD: "http://example.com/order/v1"
+  # BRIDGE_PARSER_XPATH_NAMESPACES_CMN: "http://example.com/common/v1"
+
+  # Bridge
+  BRIDGE_SHUTDOWN_TIMEOUT_SECONDS: "30"
+  BRIDGE_ENABLE_METRICS: "true"
+  BRIDGE_METRICS_PORT: "9090"
+
+---
+# =============================================================================
+# Secret — sensitive values
+# In production replace with Vault / External Secrets Operator
+# =============================================================================
+apiVersion: v1
+kind: Secret
+metadata:
+  name: kafka-redis-bridge-secrets
+  namespace: platform
+  labels:
+    app: kafka-redis-bridge
+type: Opaque
+stringData:
+  BRIDGE_KAFKA_BOOTSTRAP_SERVERS: "kafka-broker-1:9093,kafka-broker-2:9093"
+  BRIDGE_KAFKA_SASL_MECHANISM: "PLAIN"
+  BRIDGE_KAFKA_SASL_JAAS_CONFIG: >-
+    org.apache.kafka.common.security.plain.PlainLoginModule required
+    username="bridge-svc" password="CHANGEME";
+  BRIDGE_REDIS_PASSWORD: "CHANGEME"
+
+---
+# =============================================================================
+# Deployment
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: kafka-redis-bridge
+  namespace: platform
+  labels:
+    app: kafka-redis-bridge
+    version: "1.0.0"
+spec:
+  replicas: 2
+
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+      maxSurge: 1
+
+  selector:
+    matchLabels:
+      app: kafka-redis-bridge
+
+  template:
+    metadata:
+      labels:
+        app: kafka-redis-bridge
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "9090"
+        prometheus.io/path: "/metrics"
+
+    spec:
+      terminationGracePeriodSeconds: 40
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        fsGroup: 65532
+
+      # Spread replicas across availability zones
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: kafka-redis-bridge
+
+      containers:
+        - name: bridge
+          image: your-registry/kafka-redis-bridge:1.0.0
+          imagePullPolicy: Always
+
+          ports:
+            - name: metrics
+              containerPort: 9090
+              protocol: TCP
+
+          # Non-sensitive config
+          envFrom:
+            - configMapRef:
+                name: kafka-redis-bridge-config
+
+          # Sensitive config — injected individually from Secret
+          env:
+            - name: BRIDGE_KAFKA_BOOTSTRAP_SERVERS
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-redis-bridge-secrets
+                  key: BRIDGE_KAFKA_BOOTSTRAP_SERVERS
+            - name: BRIDGE_KAFKA_SASL_MECHANISM
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-redis-bridge-secrets
+                  key: BRIDGE_KAFKA_SASL_MECHANISM
+            - name: BRIDGE_KAFKA_SASL_JAAS_CONFIG
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-redis-bridge-secrets
+                  key: BRIDGE_KAFKA_SASL_JAAS_CONFIG
+            - name: BRIDGE_REDIS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: kafka-redis-bridge-secrets
+                  key: BRIDGE_REDIS_PASSWORD
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "512Mi"
+
+          # Startup probe — gives JVM time to initialise before liveness kicks in
+          startupProbe:
+            httpGet:
+              path: /healthz/live
+              port: 9090
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            failureThreshold: 12   # 60 s total
+
+          livenessProbe:
+            httpGet:
+              path: /healthz/live
+              port: 9090
+            periodSeconds: 15
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /healthz/ready
+              port: 9090
+            periodSeconds: 10
+            failureThreshold: 2
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+
+      tolerations:
+        - key: "node.kubernetes.io/not-ready"
+          operator: "Exists"
+          effect: "NoExecute"
+          tolerationSeconds: 30
+
+---
+# =============================================================================
+# Service — exposes metrics scrape endpoint inside the cluster
+# =============================================================================
+apiVersion: v1
+kind: Service
+metadata:
+  name: kafka-redis-bridge
+  namespace: platform
+  labels:
+    app: kafka-redis-bridge
+spec:
+  selector:
+    app: kafka-redis-bridge
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: metrics
+  type: ClusterIP
+
+---
+# =============================================================================
+# PodDisruptionBudget — keep at least 1 replica during node drains / rolling updates
+# =============================================================================
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: kafka-redis-bridge-pdb
+  namespace: platform
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: kafka-redis-bridge
